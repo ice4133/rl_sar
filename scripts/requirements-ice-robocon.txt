@@ -6,3 +6,4 @@ PyYAML==6.0.4
 imageio==2.38.2
 imageio-ffmpeg==0.8.1
 pillow==13.0.0
+matplotlib==3.11.2

@@ -296,6 +296,43 @@ cmake --build cmake_build --target test_ice_fsm -j2
 
 上述 `model_9998` 历史数据基于旧显式 PD。切换隐式驱动后，状态机流程不再复现该次转向倒地，但横移跟踪仍不合格；`test_ice_robocon` 已新增横移误差判据，不能再仅凭转向和不倒地判断通过。驱动改动的记录在 `logs/robocon_diagnostics/native_baseline_setup/`。新的训练基线默认关闭所有自定义奖励，先训练低速协调任务，再使用独立 Speed 任务扩到 ±2.5 m/s；训练命令与单项腾空奖励对照见 `robot_lab/README.md`。
 
+#### Robocon 动态基准：稳、准、快
+
+使用当前部署策略，经过实际 C++ / LibTorch / ICE FSM / MuJoCo 链路，无需打开窗口，不读取训练环境或启动训练：
+
+```bash
+# 首次编译评估程序并运行默认 26 组测试
+.venv-deploy/bin/python scripts/eval_ice_dynamic.py --build
+
+# 只测前后起步、停车和换向（含保留斜坡 / 直接输入策略对照）
+.venv-deploy/bin/python scripts/eval_ice_dynamic.py --axes vx --profiles step
+
+# 自定义正弦幅度（vx、vy 单位 m/s；wz 单位 rad/s）及频率
+.venv-deploy/bin/python scripts/eval_ice_dynamic.py --profiles sine \
+  --sine-amplitudes 0.2 0.1 0.2 --frequencies 0.2 0.5 1.0
+
+# 使用已保存的数据重新计算报告，不重新运行仿真
+.venv-deploy/bin/python scripts/eval_ice_dynamic.py --analyze-only \
+  --output logs/robocon_diagnostics/<本次测试目录>
+
+# 指标算法验证：已知响应时间、幅值、相位、输入失真和未达标情况
+.venv-deploy/bin/python -m unittest discover -s scripts/tests -v
+```
+
+默认结果写入 `logs/robocon_diagnostics/dynamic_<时间>/`：`report.md` 是中文报告，`overview.png` 是中文对照曲线，`metrics.json` 保存详细数值，`manifest.json` 保存参数与文件哈希。每组目录保留输入轨迹、原始日志、关节目标和力矩。报告分别展示：
+
+| 关注点 | 报告中的指标 |
+|---|---|
+| 稳 | 完整运行组数、最大倾斜、最低高度、速度波动、力矩饱和与目标限幅占比 |
+| 准 | 最后 1 秒平均绝对速度误差、累计偏航与横向跑偏 |
+| 快 | 达到本次速度变化 90% 的时间、停车时间、进入并保持误差带的时间与超调 |
+| 连续跟踪 | 0.2 / 0.5 / 1 Hz 的跟随幅度、相位与等效落后时间，附波形拟合质量 |
+| 抗扰恢复 | 前后左右 20 N、持续 0.2 秒推力后，速度回到推力前状态附近的时间 |
+
+原始目标、斜坡后控制指令、策略实际采样并保持的指令和实际速度分列记录，避免把斜坡误认为策略延迟。`ramp` 保留部署斜坡，`direct` 只在这个无界面评估程序中绕过指令斜坡；策略接管流程和关节驱动不变，正常控制程序与 YAML 不受影响。正弦测试采用定频逐组运行，每组丢弃首周期再分析 4 个周期；默认围绕零速度的小幅测试不代表其他速度、幅值或混合指令下的频响。
+
+未完成的仿真不计为通过；未达到 90% 或未持续进入误差带会明确显示“未达到”。幅值太小或波形失真时，相位不宜解释为响应快慢。闭环指令跟踪曲线不能直接推导开环稳定裕度。本基准尚未覆盖延迟、低摩擦、载荷等参数扫描，也未测量实机通信和执行延迟。
+
 导入脚本仅支持当前 Robocon 的无历史帧、无观测归一化 ELU MLP 策略。它按保存的训练配置展开关节参数和左右轮速度符号，并在动作缩放后裁剪目标；原始动作仍用于下一帧观测。改变策略结构或观测定义时，需要同步适配导入和部署代码。
 
 如果现有 `policy.pt` 和 YAML 已经就绪，只缺少 `robocon.xml`、`scene.xml`

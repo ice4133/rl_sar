@@ -740,6 +740,10 @@ if(USE_MUJOCO)
     target_link_libraries(test_ice_fsm
         rl_sdk observation_buffer ${YAML_CPP_LIBRARIES} mujoco_prebuilt
     )
+    add_executable(eval_ice_dynamic EXCLUDE_FROM_ALL tools/eval_ice_dynamic.cpp)
+    target_link_libraries(eval_ice_dynamic
+        rl_sdk observation_buffer ${YAML_CPP_LIBRARIES} mujoco_prebuilt
+    )
 
     # macOS specific frameworks and libraries
     if(SYSTEM_TYPE STREQUAL "Darwin")
