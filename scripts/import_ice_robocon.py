@@ -48,9 +48,45 @@ def resolve(value, name):
     return matches[0]
 
 
+ISOLATED_STRAFE_CLASS = (
+    "robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.ice_robocon."
+    "agents.isolated_actor:IsolatedStrafeActor"
+)
+
+
+def make_elu_mlp(dimensions):
+    layers = []
+    for i, (n_in, n_out) in enumerate(zip(dimensions, dimensions[1:])):
+        layers.append(nn.Linear(n_in, n_out))
+        if i < len(dimensions) - 2:
+            layers.append(nn.ELU())
+    return nn.Sequential(*layers)
+
+
+class IsolatedStrafePolicy(nn.Module):
+    """Export both branches in one PT with the same gate as the training actor."""
+
+    def __init__(self, mlp, adapter, actor):
+        super().__init__()
+        self.mlp = mlp
+        self.lateral_adapter = adapter
+        self.lateral_threshold = float(actor["lateral_threshold"])
+        self.full_lateral_speed = float(actor["full_lateral_speed"])
+        self.residual_limit = float(actor["residual_limit"])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        baseline = self.mlp(x)
+        pure = (x[:, 6] == 0) & (x[:, 8] == 0)
+        blend = ((x[:, 7].abs() - self.lateral_threshold)
+                 / (self.full_lateral_speed - self.lateral_threshold)).clamp(0, 1)
+        correction = self.residual_limit * torch.tanh(self.lateral_adapter(x)) * blend[:, None]
+        return torch.where((pure & (blend > 0))[:, None], baseline + correction, baseline)
+
+
 def export_policy(checkpoint, agent, output, input_dim, output_dim):
     actor = agent["actor"]
-    if (actor["class_name"] != "MLPModel" or actor["activation"] != "elu"
+    isolated = actor["class_name"] == ISOLATED_STRAFE_CLASS
+    if (actor["class_name"] not in ("MLPModel", ISOLATED_STRAFE_CLASS) or actor["activation"] != "elu"
             or actor.get("obs_normalization") or actor.get("network_cfg")):
         raise ValueError("This importer supports an unnormalized ELU MLPModel only")
     distribution = actor.get("distribution_cfg") or {}
@@ -60,30 +96,61 @@ def export_policy(checkpoint, agent, output, input_dim, output_dim):
         raise ValueError("Expected one actor observation group and no wrapper action clipping")
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     state = saved["actor_state_dict"]
-    unexpected = set(state) - {"distribution.std_param"} - {
+    allowed = {"distribution.std_param"} | {
         f"mlp.{i}.{part}" for i in range(0, 2 * (len(actor["hidden_dims"]) + 1), 2)
         for part in ("weight", "bias")
     }
+    if isolated:
+        if input_dim != 57 or output_dim != 16:
+            raise ValueError("Isolated strafe requires the Robocon 57 -> 16 contract")
+        allowed |= {f"lateral_adapter.{i}.{part}"
+                    for i in range(0, 2 * (len(actor["adapter_hidden_dims"]) + 1), 2)
+                    for part in ("weight", "bias")}
+        reference = Path(actor["baseline_checkpoint"])
+        if hashlib.sha256(reference.read_bytes()).hexdigest() != actor["baseline_sha256"]:
+            raise ValueError("Isolated strafe baseline checkpoint hash mismatch")
+        protected = torch.load(reference, map_location="cpu", weights_only=True)["actor_state_dict"]
+        if any(key not in state or not torch.equal(value, state[key]) for key, value in protected.items()):
+            raise ValueError("Isolated strafe checkpoint changed protected baseline weights")
+    unexpected = set(state) - allowed
     if unexpected:
         raise ValueError(f"Unsupported actor state: {sorted(unexpected)}")
     dimensions = [input_dim, *actor["hidden_dims"], output_dim]
-    layers = []
-    for i, (n_in, n_out) in enumerate(zip(dimensions, dimensions[1:])):
-        layers.append(nn.Linear(n_in, n_out))
-        if i < len(dimensions) - 2:
-            layers.append(nn.ELU())
-    policy = nn.Sequential(*layers).eval()
+    policy = make_elu_mlp(dimensions).eval()
     policy.load_state_dict({k.removeprefix("mlp."): v for k, v in state.items() if k.startswith("mlp.")})
+    if isolated:
+        adapter = make_elu_mlp([input_dim, *actor["adapter_hidden_dims"], output_dim]).eval()
+        adapter.load_state_dict({k.removeprefix("lateral_adapter."): v for k, v in state.items()
+                                 if k.startswith("lateral_adapter.")})
+        policy = IsolatedStrafePolicy(policy, adapter, actor).eval()
     scripted = torch.jit.script(policy)
     # Check the export against a direct evaluation of the checkpoint weights.
     generator = torch.Generator().manual_seed(42)
     samples = torch.randn(64, input_dim, generator=generator)
+    # Include pure strafe, rest, forward, turn, mixed and tiny requested turns.
+    if isolated:
+        samples[:32, 6] = 0
+        samples[:32, 8] = 0
+        samples[32:36, 6:9] = torch.tensor([[0, 0, 0], [.5, 0, 0], [0, 0, .6], [0, .2, 1e-8]])
     with torch.inference_mode():
         expected = samples
         for i in range(len(dimensions) - 1):
             expected = nn.functional.linear(expected, state[f"mlp.{2*i}.weight"], state[f"mlp.{2*i}.bias"])
             if i < len(dimensions) - 2:
                 expected = nn.functional.elu(expected)
+        if isolated:
+            residual = samples
+            adapter_dims = [input_dim, *actor["adapter_hidden_dims"], output_dim]
+            for i in range(len(adapter_dims) - 1):
+                residual = nn.functional.linear(residual, state[f"lateral_adapter.{2*i}.weight"],
+                                                state[f"lateral_adapter.{2*i}.bias"])
+                if i < len(adapter_dims) - 2:
+                    residual = nn.functional.elu(residual)
+            pure = (samples[:, 6] == 0) & (samples[:, 8] == 0)
+            blend = ((samples[:, 7].abs() - actor["lateral_threshold"])
+                     / (actor["full_lateral_speed"] - actor["lateral_threshold"])).clamp(0, 1)
+            corrected = expected + actor["residual_limit"] * residual.tanh() * blend[:, None]
+            expected = torch.where((pure & (blend > 0))[:, None], corrected, expected)
         torch.testing.assert_close(scripted(samples), expected)
     output.parent.mkdir(parents=True, exist_ok=True)
     scripted.save(str(output))
